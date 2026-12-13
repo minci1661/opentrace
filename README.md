@@ -1,100 +1,97 @@
 # OpenTrace
 
-**Local-first log triage for developers.** OpenTrace groups recurring failures, highlights the signals worth investigating, and creates shareable debugging reports without uploading log data.
+**Offline-first log investigation for developers.** OpenTrace turns noisy application logs into grouped failure patterns, preserves stack traces, redacts common sensitive values, and compares reports to show what is new, resolved, or changing.
 
-> Status: early development (`0.1.0`). This is a useful first release, not a claim of production-grade observability coverage.
+> Current status: `0.2.0` — early alpha. Useful for local triage; not a replacement for a production observability platform.
 
-## Why OpenTrace?
+## Why it exists
 
-Logs are often noisy: the same underlying failure appears hundreds of times with changing request IDs, timestamps, IP addresses, or other values. OpenTrace helps developers move from raw text to a short list of recurring failure patterns.
+During debugging, one underlying failure can appear hundreds of times with changing request IDs, timestamps, IPs, or user identifiers. OpenTrace groups similar events so developers can prioritize recurring failures rather than manually scan every line.
 
-- **Local by default:** analysis runs on your machine. No account, hosted service, telemetry, or network access is required.
-- **Useful grouping:** recurring warning/error messages are grouped by a normalized fingerprint.
-- **Privacy-aware output:** common secrets and identifiers are redacted before they appear in reports.
-- **Reproducible reports:** JSON output is structured and deterministic apart from its generated timestamp.
-- **Small footprint:** Python standard library at runtime; no heavyweight dependencies.
+## Features
+
+- Plain-text and JSON Lines (`.jsonl`, `.ndjson`) parsing.
+- Multiline event assembly for stack traces and continuation lines.
+- Severity filtering (`WARN`, `ERROR`, `CRITICAL`).
+- Heuristic fingerprinting to group similar messages despite changing numbers.
+- Best-effort masking of emails, IPv4 addresses, UUIDs, bearer credentials, common secret assignments, and token-like values.
+- Markdown and structured JSON reports with counts, fingerprints, timestamps, source files, and line references.
+- Baseline comparison: identify new, resolved, and changed failure groups between two JSON reports.
+- Recursive directory scanning with deterministic file ordering.
+- No telemetry, no account, no network calls, no runtime third-party dependencies.
+
+## Requirements
+
+Python 3.10+. Windows, macOS, and Linux.
 
 ## Quick start
 
-Requires Python 3.10 or newer.
+From the repository directory:
 
 ```bash
-python -m opentrace examples/application.log
+python -m opentrace scan examples/sample.log
 ```
 
-Create a JSON report:
+Scan a folder and save JSON:
 
 ```bash
-python -m opentrace ./logs/ --format json --output report.json
+python -m opentrace scan ./logs --format json --output current.json
 ```
 
-Create a Markdown report:
+Only show errors:
 
 ```bash
-python -m opentrace ./logs/ --format markdown --output report.md
+python -m opentrace scan ./logs --min-level ERROR
 ```
 
-Install the command globally in the active Python environment:
+Compare two saved JSON reports:
+
+```bash
+python -m opentrace compare baseline.json current.json --output changes.json
+```
+
+Disable multiline assembly for strictly line-oriented logs:
+
+```bash
+python -m opentrace scan ./logs --no-multiline
+```
+
+Install as a command:
 
 ```bash
 python -m pip install .
-opentrace ./logs/
+opentrace scan ./logs
 ```
 
-## What it does
+## How grouping works
 
-1. Reads individual log files or recursively discovers `.log`, `.txt`, `.jsonl`, and `.ndjson` files in directories.
-2. Recognizes common plain-text severity labels and common JSON log fields.
-3. Filters to warning-level and higher events for the initial triage report.
-4. Normalizes changing numbers and common identifiers to group similar messages.
-5. Redacts common email addresses, IPv4 addresses, UUIDs, bearer credentials, secret assignments, and long token-like strings.
-6. Produces a Markdown or JSON report with counts, fingerprints, example messages, source files, and line references.
-
-## Example
-
-Input:
-
-```text
-2026-12-01T10:01:12Z ERROR database connection failed for user person@example.com
-2026-12-01T10:01:15Z ERROR database connection failed for user other@example.com
-```
-
-The report groups the events and redacts email addresses. The source files are never modified.
+OpenTrace redacts common identifiers, replaces variable numbers and hexadecimal values with placeholders, normalizes whitespace, then hashes the normalized message into a short fingerprint. This is a heuristic: messages grouped together may not share the same root cause, and distinct causes can occasionally look alike. Use the fingerprint as a triage aid, not as proof.
 
 ## Privacy and security
 
-OpenTrace does not make network requests and does not modify source logs. Redaction is **best-effort**, not a guarantee that every secret or personal identifier will be detected. Review reports before sharing them. Do not use real production logs in public issues or pull requests.
+All analysis runs locally. OpenTrace reads source files but never edits or deletes them. There is no network client or telemetry in the runtime package.
 
-See [SECURITY.md](SECURITY.md) for responsible vulnerability reporting and [docs/PRIVACY.md](docs/PRIVACY.md) for the data-handling model.
+Redaction is pattern-based and **not guaranteed to catch every secret or personal identifier**. Review reports before sharing them. Do not attach production logs or secrets to public issues. See [docs/PRIVACY.md](docs/PRIVACY.md) and [SECURITY.md](SECURITY.md).
 
 ## Development
 
 ```bash
 python -m pip install -e ".[dev]"
 python -m pytest
-python -m opentrace examples/application.log --format json
 ```
 
-The test suite uses synthetic log data only.
-
-## Project principles
-
-- Local-first and offline-capable.
-- No telemetry or hidden data collection.
-- Explicit, reviewable output.
-- Conservative claims about redaction and detection.
-- Small, understandable components over a large dependency stack.
+Tests use synthetic fixtures. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Roadmap
 
-- [ ] Configurable severity thresholds and redaction rules.
-- [ ] Better multiline exception and stack-trace grouping.
-- [ ] Support for common structured logging formats.
-- [ ] SARIF export for integration with developer workflows.
-- [ ] Baseline comparison between two reports.
-- [ ] Optional GitHub Actions integration that never uploads raw logs by default.
+- [ ] Configurable custom redaction rules.
+- [ ] Better timestamp parsing and time-window filters.
+- [ ] JSON report schema validation and compatibility guarantees.
+- [ ] Optional HTML report output.
+- [ ] More robust multiline handling for mixed-format logs.
+- [ ] SARIF export for security and code-scanning workflows.
 
-Roadmap items are proposals, not implemented features. Contributions and focused issue reports are welcome.
+Roadmap items are planned, not implemented.
 
 ## License
 

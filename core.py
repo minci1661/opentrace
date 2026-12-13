@@ -1,206 +1,196 @@
-"""Core log parsing, redaction, grouping, and report generation.
-
-The module intentionally uses only the Python standard library. It never sends
-input data over the network and never modifies source log files.
-"""
+"""Offline log parsing and analysis engine. Standard-library only."""
 from __future__ import annotations
-
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-import hashlib
-import json
+import hashlib, json, re
 from pathlib import Path
-import re
 from typing import Iterable, Iterator, Sequence
 
+LEVELS = {"TRACE": 0, "DEBUG": 1, "INFO": 2, "WARN": 3, "WARNING": 3,
+          "ERROR": 4, "FATAL": 5, "CRITICAL": 5}
 LEVEL_RE = re.compile(r"\b(TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|CRITICAL)\b", re.I)
-TIMESTAMP_RE = re.compile(
-    r"^\s*(?:\[[^\]]+\]\s*)?"
-    r"(?:\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?\s*)"
+START_RE = re.compile(
+    r"^\s*(?:\[[^\]]+\]\s*)?(?:\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?\s+)?"
+    r"(?:TRACE|DEBUG|INFO|WARN|WARNING|ERROR|FATAL|CRITICAL)\b", re.I
 )
-ASSIGNMENT_SECRET_RE = re.compile(
+TS_RE = re.compile(r"^\s*(\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?)\s+")
+SECRET_RE = re.compile(
     r"(?i)\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|"
-    r"refresh[_-]?token|authorization)\b(\s*[:=]\s*)([^\s,;]+)"
+    r"refresh[_-]?token|client[_-]?secret|authorization)\b(\s*[:=]\s*)([^\s,;]+)"
 )
 BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
 EMAIL_RE = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
-IPV4_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+IP_RE = re.compile(r"\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b")
+UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.I)
 LONG_TOKEN_RE = re.compile(r"\b(?=[A-Za-z0-9_-]{28,}\b)(?=.*[A-Za-z])(?=.*\d)[A-Za-z0-9_-]+\b")
-UUID_RE = re.compile(
-    r"\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b", re.I
-)
+NUMBER_RE = re.compile(r"\b\d+\b")
+HEX_RE = re.compile(r"\b0x[0-9a-f]+\b", re.I)
+DEFAULT_EXTENSIONS = {".log", ".txt", ".jsonl", ".ndjson"}
 
-SEVERITY_ORDER = {"TRACE": 0, "DEBUG": 1, "INFO": 2, "WARN": 3,
-                  "WARNING": 3, "ERROR": 4, "FATAL": 5, "CRITICAL": 5}
-
-
-@dataclass(frozen=True)
-class LogEvent:
+@dataclass
+class Event:
     source: str
     line: int
     timestamp: str | None
     level: str
     message: str
 
-
-@dataclass
-class Finding:
-    fingerprint: str
-    level: str
-    count: int
-    first_seen: str | None
-    last_seen: str | None
-    example: str
-    sources: list[str]
-    lines: list[int]
-
-
 def redact(text: str) -> str:
-    """Best-effort redaction of common secrets and personal identifiers."""
-    text = ASSIGNMENT_SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
+    text = SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[REDACTED]", text)
     text = BEARER_RE.sub("Bearer [REDACTED]", text)
     text = EMAIL_RE.sub("[EMAIL]", text)
-    text = IPV4_RE.sub("[IP]", text)
+    text = IP_RE.sub("[IP]", text)
     text = UUID_RE.sub("[UUID]", text)
-    text = LONG_TOKEN_RE.sub("[TOKEN]", text)
-    return text
+    return LONG_TOKEN_RE.sub("[TOKEN]", text)
 
-
-def _normalise_message(message: str) -> str:
-    message = TIMESTAMP_RE.sub("", message)
-    message = LEVEL_RE.sub("", message, count=1)
-    message = redact(message)
-    message = re.sub(r"\b0x[0-9a-f]+\b", "[HEX]", message, flags=re.I)
-    message = re.sub(r"\b\d+\b", "[N]", message)
-    message = re.sub(r"\s+", " ", message).strip().lower()
-    return message[:1200]
-
-
-def _parse_json_line(raw: str) -> tuple[str | None, str, str] | None:
+def parse_record(raw: str):
+    """Return timestamp, severity, message for common text or JSON records."""
     try:
         obj = json.loads(raw)
     except (json.JSONDecodeError, TypeError):
-        return None
-    if not isinstance(obj, dict):
-        return None
-    timestamp = obj.get("timestamp") or obj.get("@timestamp") or obj.get("time")
-    level = obj.get("level") or obj.get("severity") or obj.get("log.level") or "INFO"
-    message = obj.get("message") or obj.get("msg") or obj.get("error") or raw
-    return (str(timestamp) if timestamp is not None else None,
-            str(level).upper(), str(message))
+        obj = None
+    if isinstance(obj, dict):
+        ts = obj.get("timestamp") or obj.get("@timestamp") or obj.get("time") or obj.get("ts")
+        level = obj.get("level") or obj.get("severity") or obj.get("log.level") or "INFO"
+        msg = obj.get("message") or obj.get("msg") or obj.get("error") or raw
+        return str(ts) if ts is not None else None, str(level).upper(), str(msg)
+    match = TS_RE.match(raw)
+    ts = match.group(1) if match else None
+    body = raw[match.end():] if match else raw
+    lm = LEVEL_RE.search(body)
+    level = lm.group(1).upper() if lm else "INFO"
+    return ts, level, body.strip()
 
-
-def parse_line(raw: str) -> tuple[str | None, str, str]:
-    parsed = _parse_json_line(raw)
-    if parsed:
-        return parsed
-    timestamp = None
-    match = re.match(r"^\s*(\d{4}-\d{2}-\d{2}[T ][0-9:.+-]+Z?)\s+(.*)$", raw)
-    body = raw
-    if match:
-        timestamp, body = match.group(1), match.group(2)
-    level_match = LEVEL_RE.search(body)
-    level = level_match.group(1).upper() if level_match else "INFO"
-    return timestamp, level, body.strip()
-
-
-def iter_events(paths: Sequence[Path]) -> Iterator[LogEvent]:
+def read_events(paths: Sequence[Path], multiline: bool = True) -> Iterator[Event]:
+    """Read files safely; continuation lines are attached to preceding record."""
     for path in paths:
         try:
-            with path.open("r", encoding="utf-8", errors="replace") as stream:
-                for number, raw in enumerate(stream, 1):
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                current = None
+                start_line = 0
+                for line_no, raw in enumerate(fh, 1):
                     line = raw.rstrip("\r\n")
                     if not line.strip():
                         continue
-                    timestamp, level, message = parse_line(line)
-                    yield LogEvent(
-                        source=str(path),
-                        line=number,
-                        timestamp=timestamp,
-                        level=level if level in SEVERITY_ORDER else "INFO",
-                        message=redact(message),
-                    )
-        except (OSError, UnicodeError) as exc:
+                    is_json = path.suffix.lower() in {".jsonl", ".ndjson"}
+                    is_new = bool(START_RE.match(line)) or (is_json and _is_json_object(line))
+                    if current is not None and multiline and not is_new:
+                        current["message"] += "\n" + line
+                        continue
+                    if current is not None:
+                        yield Event(str(path), start_line, current["timestamp"], current["level"],
+                                    redact(current["message"]))
+                    ts, level, msg = parse_record(line)
+                    current = {"timestamp": ts, "level": level if level in LEVELS else "INFO",
+                               "message": msg}
+                    start_line = line_no
+                if current is not None:
+                    yield Event(str(path), start_line, current["timestamp"], current["level"],
+                                redact(current["message"]))
+        except OSError as exc:
             raise RuntimeError(f"Cannot read {path}: {exc}") from exc
 
+def _is_json_object(line: str) -> bool:
+    try:
+        return isinstance(json.loads(line), dict)
+    except json.JSONDecodeError:
+        return False
 
-def discover_inputs(inputs: Sequence[str]) -> list[Path]:
-    """Resolve files and directories deterministically, without following symlinks."""
-    found: set[Path] = set()
-    allowed = {".log", ".txt", ".jsonl", ".ndjson"}
+def discover(inputs: Sequence[str]) -> list[Path]:
+    found = set()
     for item in inputs:
-        path = Path(item).expanduser()
-        if path.is_file():
-            found.add(path.resolve())
-        elif path.is_dir():
-            for candidate in path.rglob("*"):
-                if candidate.is_file() and candidate.suffix.lower() in allowed:
-                    found.add(candidate.resolve())
+        p = Path(item).expanduser()
+        if p.is_file():
+            found.add(p.resolve())
+        elif p.is_dir():
+            found.update(x.resolve() for x in p.rglob("*")
+                         if x.is_file() and x.suffix.lower() in DEFAULT_EXTENSIONS)
         else:
             raise FileNotFoundError(f"Input does not exist: {item}")
-    return sorted(found, key=lambda p: str(p).casefold())
+    return sorted(found, key=lambda x: str(x).casefold())
 
+def normalize(message: str) -> str:
+    msg = redact(message)
+    msg = HEX_RE.sub("[HEX]", msg)
+    msg = NUMBER_RE.sub("[N]", msg)
+    msg = re.sub(r"\b[0-9a-f]{12,}\b", "[ID]", msg, flags=re.I)
+    msg = re.sub(r"\s+", " ", msg).strip().lower()
+    return msg[:1600]
 
-def build_report(events: Iterable[LogEvent], *, generated_at: str | None = None) -> dict:
-    groups: dict[str, list[LogEvent]] = {}
+def analyze(events: Iterable[Event], min_level: str = "WARN") -> dict:
+    threshold = LEVELS[min_level.upper()]
+    groups = defaultdict(list)
+    totals = Counter()
     for event in events:
-        if SEVERITY_ORDER.get(event.level, 0) < SEVERITY_ORDER["WARN"]:
+        level = event.level.upper()
+        totals[level] += 1
+        if LEVELS.get(level, 0) < threshold:
             continue
-        normalized = _normalise_message(event.message)
-        if not normalized:
-            normalized = "[empty failure message]"
-        fingerprint = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
-        groups.setdefault(fingerprint, []).append(event)
-
-    findings: list[Finding] = []
-    for fingerprint, group in groups.items():
-        group.sort(key=lambda e: (e.timestamp or "", e.source, e.line))
-        strongest = max(group, key=lambda e: SEVERITY_ORDER.get(e.level, 0)).level
-        findings.append(Finding(
-            fingerprint=fingerprint,
-            level=strongest,
-            count=len(group),
-            first_seen=group[0].timestamp,
-            last_seen=group[-1].timestamp,
-            example=group[0].message[:500],
-            sources=sorted({e.source for e in group}),
-            lines=sorted({e.line for e in group})[:100],
-        ))
-    findings.sort(key=lambda f: (-f.count, -SEVERITY_ORDER.get(f.level, 0), f.fingerprint))
+        normalized = normalize(event.message) or "[empty message]"
+        fp = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+        groups[fp].append(event)
+    findings = []
+    for fp, items in groups.items():
+        items.sort(key=lambda e: (e.timestamp or "", e.source, e.line))
+        strongest = max(items, key=lambda e: LEVELS.get(e.level, 0)).level
+        findings.append({
+            "fingerprint": fp, "level": strongest, "count": len(items),
+            "first_seen": items[0].timestamp, "last_seen": items[-1].timestamp,
+            "example": items[0].message[:1000],
+            "sources": sorted({e.source for e in items}),
+            "line_references": [{"file": e.source, "line": e.line} for e in items[:200]],
+        })
+    findings.sort(key=lambda x: (-x["count"], -LEVELS[x["level"]], x["fingerprint"]))
     return {
-        "schema_version": "1.0",
-        "tool": "OpenTrace",
-        "generated_at": generated_at or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "schema_version": "1.0", "tool": "OpenTrace", "tool_version": "0.2.0",
+        "generated_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "settings": {"minimum_level": min_level.upper(), "multiline": True},
         "summary": {
-            "failure_groups": len(findings),
-            "total_warning_or_higher_events": sum(f.count for f in findings),
-            "levels": dict(sorted(Counter(f.level for f in findings).items())),
+            "files_scanned": len({e.source for e in all_events}) if False else None,
+            "events_by_level": dict(sorted(totals.items())),
+            "groups_found": len(findings),
+            "events_in_findings": sum(x["count"] for x in findings),
         },
-        "findings": [asdict(f) for f in findings],
-        "disclaimer": "Redaction is best-effort. Review reports before sharing.",
+        "findings": findings,
+        "limitations": [
+            "Redaction is pattern-based and best-effort; inspect reports before sharing.",
+            "Grouping is heuristic and does not prove a shared root cause.",
+        ],
     }
 
-
-def render_markdown(report: dict) -> str:
-    summary = report["summary"]
-    lines = [
-        "# OpenTrace report", "",
-        f"- Generated: `{report['generated_at']}`",
-        f"- Failure groups: **{summary['failure_groups']}**",
-        f"- Warning-or-higher events: **{summary['total_warning_or_higher_events']}**",
-        "", "## Findings", "",
-    ]
+def markdown(report: dict) -> str:
+    s = report["summary"]
+    out = ["# OpenTrace investigation report", "",
+           f"- Generated: `{report['generated_at']}`",
+           f"- Failure groups: **{s['groups_found']}**",
+           f"- Events in groups: **{s['events_in_findings']}**",
+           f"- Minimum severity: **{report['settings']['minimum_level']}**", "",
+           "## Events by severity", ""]
+    for level, count in s["events_by_level"].items():
+        out.append(f"- {level}: {count}")
+    out += ["", "## Findings", ""]
     if not report["findings"]:
-        lines.append("No warning, error, or critical events were detected.")
-    for index, finding in enumerate(report["findings"], 1):
-        lines.extend([
-            f"### {index}. {finding['level']} — {finding['count']} occurrence(s)",
-            f"- Fingerprint: `{finding['fingerprint']}`",
-            f"- First seen: `{finding['first_seen'] or 'unknown'}`",
-            f"- Last seen: `{finding['last_seen'] or 'unknown'}`",
-            f"- Sources: {', '.join(f'`{s}`' for s in finding['sources'])}",
-            "", "```text", finding["example"], "```", "",
-        ])
-    lines.extend(["---", "", f"> {report['disclaimer']}", ""])
-    return "\n".join(lines)
+        out.append("No events met the selected severity threshold.")
+    for i, f in enumerate(report["findings"], 1):
+        out += [f"### {i}. {f['level']} — {f['count']} occurrence(s)",
+                f"- Fingerprint: `{f['fingerprint']}`",
+                f"- First / last: `{f['first_seen'] or 'unknown'}` / `{f['last_seen'] or 'unknown'}`",
+                f"- Sources: {', '.join('`'+x+'`' for x in f['sources'])}", "",
+                "```text", f["example"], "```", ""]
+        if len(f["line_references"]) <= 20:
+            out += [f"- Lines: " + ", ".join(f"`{x['file']}:{x['line']}`" for x in f["line_references"]), ""]
+    out += ["## Limitations", ""]
+    out += [f"- {x}" for x in report["limitations"]]
+    return "\n".join(out) + "\n"
+
+def compare_reports(old: dict, new: dict) -> dict:
+    before = {x["fingerprint"]: x for x in old.get("findings", [])}
+    after = {x["fingerprint"]: x for x in new.get("findings", [])}
+    return {
+        "new": [after[k] for k in sorted(after.keys() - before.keys())],
+        "resolved": [before[k] for k in sorted(before.keys() - after.keys())],
+        "changed": [{"before": before[k], "after": after[k]}
+                    for k in sorted(before.keys() & after.keys())
+                    if before[k]["count"] != after[k]["count"]],
+    }

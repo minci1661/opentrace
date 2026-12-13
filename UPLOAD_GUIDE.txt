@@ -1,0 +1,11 @@
+GITHUB WEB UPLOAD
+
+1. Extract this ZIP.
+2. Open https://github.com/minci1661/opentrace
+3. Choose Add file > Upload files.
+4. Upload the CONTENTS of this folder, keeping folders intact.
+5. Do not upload this ZIP as a single file.
+6. Commit the files to the main branch.
+
+No local installation is needed just to publish the source code.
+To run tests or use the tool locally, Python 3.10+ is required.

@@ -1,47 +1,53 @@
-from __future__ import annotations
-
-import argparse
-import json
+import argparse, json, sys
 from pathlib import Path
-import sys
+from .core import analyze, compare_reports, discover, markdown, read_events
 
-from .core import build_report, discover_inputs, iter_events, render_markdown
+def parser():
+    p = argparse.ArgumentParser(prog="opentrace",
+        description="Investigate local application logs and compare reports.")
+    sub = p.add_subparsers(dest="command", required=True)
+    scan = sub.add_parser("scan", help="Scan log files or directories")
+    scan.add_argument("inputs", nargs="+")
+    scan.add_argument("--min-level", choices=["WARN", "ERROR", "CRITICAL"], default="WARN")
+    scan.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    scan.add_argument("--output", "-o")
+    scan.add_argument("--no-multiline", action="store_true",
+                      help="Treat each non-empty line as a separate event.")
+    diff = sub.add_parser("compare", help="Compare two previously generated JSON reports")
+    diff.add_argument("baseline")
+    diff.add_argument("current")
+    diff.add_argument("--output", "-o")
+    return p
 
+def write_output(data, target):
+    if target:
+        path = Path(target)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(data, encoding="utf-8")
+        print(f"Report saved: {path}")
+    else:
+        sys.stdout.write(data)
 
-def make_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="opentrace",
-        description="Group recurring log failures into a local, privacy-aware report.",
-    )
-    parser.add_argument("inputs", nargs="+", help="Log file(s) or directories to scan")
-    parser.add_argument("--format", choices=("json", "markdown"), default="markdown")
-    parser.add_argument("--output", "-o", help="Write report to this path (default: stdout)")
-    parser.add_argument("--include-empty", action="store_true",
-                        help="Reserved for future filtering controls; currently no-op.")
-    parser.add_argument("--version", action="version", version="OpenTrace 0.1.0")
-    return parser
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = make_parser().parse_args(argv)
+def main(argv=None):
+    args = parser().parse_args(argv)
     try:
-        paths = discover_inputs(args.inputs)
-        if not paths:
-            raise FileNotFoundError("No supported log files found.")
-        report = build_report(iter_events(paths))
-        output = json.dumps(report, indent=2, ensure_ascii=False) + "\n" if args.format == "json" else render_markdown(report)
-        if args.output:
-            target = Path(args.output)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(output, encoding="utf-8")
-            print(f"OpenTrace: report written to {target}")
+        if args.command == "scan":
+            paths = discover(args.inputs)
+            if not paths:
+                raise FileNotFoundError("No supported log files found.")
+            report = analyze(read_events(paths, multiline=not args.no_multiline), args.min_level)
+            report["summary"]["files_scanned"] = len(paths)
+            result = json.dumps(report, indent=2, ensure_ascii=False) + "\n" if args.format == "json" else markdown(report)
+            write_output(result, args.output)
         else:
-            sys.stdout.write(output)
+            old = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
+            new = json.loads(Path(args.current).read_text(encoding="utf-8"))
+            result = json.dumps(compare_reports(old, new), indent=2, ensure_ascii=False) + "\n"
+            write_output(result, args.output)
         return 0
-    except (OSError, RuntimeError, FileNotFoundError) as exc:
-        print(f"opentrace: error: {exc}", file=sys.stderr)
+    except (OSError, ValueError, RuntimeError, KeyError, json.JSONDecodeError) as exc:
+        print(f"opentrace: {exc}", file=sys.stderr)
         return 2
-
 
 if __name__ == "__main__":
     raise SystemExit(main())

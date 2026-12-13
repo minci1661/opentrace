@@ -1,14 +1,7 @@
 # Privacy model
 
-OpenTrace is designed for local analysis.
+OpenTrace runs locally and has no telemetry or network client. It reads log inputs and writes reports only when requested. It does not modify source logs.
 
-- Runtime analysis uses only the Python standard library.
-- The program does not send logs, reports, or usage data to a remote service.
-- Input files are opened for reading; OpenTrace does not rewrite or delete them.
-- Common email addresses, IPv4 addresses, UUIDs, bearer values, secret assignments, and long token-like strings are redacted in report examples.
+The current redaction rules cover common email addresses, IPv4 addresses, UUIDs, bearer values, common secret assignments, and some token-like strings. This is not exhaustive. Encoded credentials, custom formats, secrets embedded in unusual fields, and multiline values may not be detected. Always review reports before sharing.
 
-## Important limitation
-
-Pattern-based redaction cannot guarantee detection of every secret or personal identifier. Custom formats, encoded values, multiline credentials, and unusual token formats may remain. Always inspect a report before sharing it.
-
-OpenTrace does not claim compliance with any regulatory framework or replace an organization's logging and data-handling policies.
+OpenTrace makes no claim of regulatory compliance and does not replace organizational data-handling rules.

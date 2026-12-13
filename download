@@ -6,7 +6,5 @@ __pycache__/
 venv/
 dist/
 build/
-.coverage
-htmlcov/
 .DS_Store
 Thumbs.db
