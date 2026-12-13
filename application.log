@@ -1,0 +1,5 @@
+2026-12-01T10:00:00Z INFO service started
+2026-12-01T10:01:10Z WARN retrying request 1842 after timeout
+2026-12-01T10:01:12Z ERROR database connection failed for user person@example.com
+2026-12-01T10:01:15Z ERROR database connection failed for user other@example.com
+2026-12-01T10:02:00Z CRITICAL worker crashed with code 503
